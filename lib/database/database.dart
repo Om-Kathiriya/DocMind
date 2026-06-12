@@ -156,6 +156,12 @@ class AppDatabase extends _$AppDatabase {
   Future<List<Document>> getAllDocuments() => select(documents).get();
   Future<int> insertDocument(DocumentsCompanion doc) => into(documents).insert(doc);
   Future<int> deleteDocument(String id) => (delete(documents)..where((t) => t.id.equals(id))).go();
+  Future<void> clearDocumentContent(String docId) async {
+    await transaction(() async {
+      await (delete(pages)..where((t) => t.documentId.equals(docId))).go();
+      await (delete(chunks)..where((t) => t.documentId.equals(docId))).go();
+    });
+  }
   Future<bool> renameDocument(String id, String newTitle) async {
     final updated = await (update(documents)..where((t) => t.id.equals(id)))
         .write(DocumentsCompanion(title: Value(newTitle)));
@@ -186,6 +192,13 @@ class AppDatabase extends _$AppDatabase {
   }
   Future<void> insertChunkEmbeddings(List<ChunkEmbeddingsCompanion> embeddingList) async {
     await batch((b) => b.insertAll(chunkEmbeddings, embeddingList));
+  }
+
+  // Citations CRUD helpers
+  Future<List<Citation>> getCitationsForChunk(String chunkId) =>
+      (select(citations)..where((t) => t.chunkId.equals(chunkId))).get();
+  Future<void> insertCitations(List<CitationsCompanion> citationList) async {
+    await batch((b) => b.insertAll(citations, citationList));
   }
 
   /// Performs full-text search on chunks_fts for a specific document and query.

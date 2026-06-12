@@ -3,6 +3,8 @@ package com.example.docmind.docmind
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.example.docmind/parser"
@@ -13,14 +15,28 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "parsePdf" -> {
                     val path = call.argument<String>("path")
-                    // Placeholder for PDF extraction (PyMuPDF / OpenDataLoader in subsequent phases)
-                    result.success(mapOf(
-                        "status" to "success",
-                        "path" to path,
-                        "pages" to listOf(
-                            mapOf("page" to 1, "text" to "DocMind Sample Digital Page Content")
-                        )
-                    ))
+                    if (path == null) {
+                        result.error("INVALID_ARGUMENT", "Path is null", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        if (!Python.isStarted()) {
+                            Python.start(AndroidPlatform(this))
+                        }
+                        val py = Python.getInstance()
+                        val pyModule = py.getModule("parser")
+                        val pyFunc = pyModule.get("parse_pdf_layout")
+                        val pyResult = pyFunc?.call(path)
+                        val jsonString = pyResult?.toString()
+                        
+                        if (jsonString != null) {
+                            result.success(jsonString)
+                        } else {
+                            result.error("PARSING_ERROR", "Failed to parse PDF: Python returned null", null)
+                        }
+                    } catch (e: Exception) {
+                        result.error("NATIVE_ERROR", e.message, e.stackTraceToString())
+                    }
                 }
                 "ocrImage" -> {
                     val path = call.argument<String>("path")

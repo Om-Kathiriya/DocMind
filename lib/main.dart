@@ -1261,11 +1261,11 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                               ),
                               const SizedBox(width: 8),
                               IconButton(
-                                icon: const Icon(Icons.edit_outlined, size: 14, color: Color(0xFF64748B)),
-                                tooltip: "Rename",
+                                icon: const Icon(Icons.translate, size: 14, color: Color(0xFF64748B)),
+                                tooltip: "Change Language",
                                 padding: EdgeInsets.zero,
                                 constraints: const BoxConstraints(),
-                                onPressed: () => _showRenameDialog(context, doc),
+                                onPressed: () => _showChangeLanguageDialog(context, doc),
                               ),
                               const SizedBox(width: 8),
                               IconButton(
@@ -1292,40 +1292,130 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
     );
   }
 
-  void _showRenameDialog(BuildContext context, Document doc) {
-    final controller = TextEditingController(text: doc.title);
+  void _showChangeLanguageDialog(BuildContext context, Document doc) {
+    String selectedLanguage = doc.language ?? 'eng';
+
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
-        title: const Text("Rename Document", style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          style: const TextStyle(color: Colors.white, fontSize: 14),
-          decoration: const InputDecoration(
-            isDense: true,
-            hintText: "Enter new name...",
-            focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: Color(0xFF10B981))),
-          ),
-        ),
-        actions: [
-          TextButton(
-            child: const Text("Cancel", style: TextStyle(color: Color(0xFF64748B))),
-            onPressed: () => Navigator.pop(ctx),
-          ),
-          TextButton(
-            child: const Text("Save", style: TextStyle(color: Color(0xFF10B981))),
-            onPressed: () {
-              final newName = controller.text.trim();
-              if (newName.isNotEmpty) {
-                ref.read(documentListProvider.notifier).renameDocument(doc.id, newName);
-              }
-              Navigator.pop(ctx);
-            },
-          ),
-        ],
-      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              backgroundColor: const Color(0xFF1E293B),
+              title: const Text("Change OCR Language", style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white)),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text("OCR Language", style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  DropdownButtonFormField<String>(
+                    value: selectedLanguage,
+                    dropdownColor: const Color(0xFF1E293B),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      filled: true,
+                      fillColor: Color(0xFF0F172A),
+                      border: OutlineInputBorder(borderSide: BorderSide(color: Color(0xFF334155))),
+                      focusedBorder: OutlineInputBorder(borderSide: BorderSide(color: Color(0xFF10B981))),
+                    ),
+                    style: const TextStyle(color: Colors.white, fontSize: 14),
+                    items: const [
+                      DropdownMenuItem(value: 'eng', child: Text("English")),
+                      DropdownMenuItem(value: 'hin', child: Text("Hindi")),
+                      DropdownMenuItem(value: 'guj', child: Text("Gujarati")),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) {
+                        setDialogState(() {
+                          selectedLanguage = val;
+                        });
+                      }
+                    },
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  child: const Text("Cancel", style: TextStyle(color: Color(0xFF64748B))),
+                  onPressed: () => Navigator.pop(ctx),
+                ),
+                TextButton(
+                  child: const Text("Save", style: TextStyle(color: Color(0xFF10B981), fontWeight: FontWeight.bold)),
+                  onPressed: () async {
+                    final languageChanged = selectedLanguage != doc.language;
+
+                    Navigator.pop(ctx); // Close settings dialog
+
+                    if (languageChanged) {
+                      // Show progress dialog for re-extraction
+                      if (!context.mounted) return;
+                      showDialog(
+                        context: context,
+                        barrierDismissible: false,
+                        builder: (progressCtx) => const Center(
+                          child: Card(
+                            color: Color(0xFF1E293B),
+                            child: Padding(
+                              padding: EdgeInsets.symmetric(horizontal: 24.0, vertical: 20.0),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  CircularProgressIndicator(
+                                    valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF10B981)),
+                                  ),
+                                  SizedBox(height: 16),
+                                  Text(
+                                    "Re-extracting Document Content...",
+                                    style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white),
+                                  ),
+                                  SizedBox(height: 4),
+                                  Text(
+                                    "Performing OCR with new language and re-indexing...",
+                                    style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+
+                      try {
+                        final rag = ref.read(ragServiceProvider);
+                        // Re-extract document content
+                        await rag.reExtractDocument(doc, selectedLanguage);
+                        
+                        // Reload document list
+                        await ref.read(documentListProvider.notifier).loadDocuments();
+
+                        // Refresh active document view if the current document is edited
+                        final activeDocId = ref.read(activeDocumentProvider);
+                        if (activeDocId == doc.id) {
+                          ref.read(activeDocumentProvider.notifier).selectDocument(doc.id);
+                        }
+                      } catch (e) {
+                        print("Error re-extracting document: $e");
+                        if (!context.mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text("Error re-extracting document: $e"),
+                            backgroundColor: const Color(0xFFEF4444),
+                          ),
+                        );
+                      } finally {
+                        if (context.mounted) {
+                          Navigator.of(context, rootNavigator: true).pop(); // Close progress dialog
+                        }
+                      }
+                    }
+                  },
+                ),
+              ],
+            );
+          },
+        );
+      },
     );
   }
 

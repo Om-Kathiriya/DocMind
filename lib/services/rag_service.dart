@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
+import 'package:flutter/services.dart';
 import 'package:drift/drift.dart' as drift;
 import 'package:docmind/database/database.dart';
 import 'package:docmind/services/onnx_embedding_service.dart';
@@ -21,6 +22,7 @@ class SearchResult {
 class RagService {
   final AppDatabase database;
   final OnnxEmbeddingService embeddingService;
+  static const _channel = MethodChannel('com.example.docmind/parser');
 
   RagService({
     required this.database,
@@ -494,11 +496,9 @@ class RagService {
     final List<PagesCompanion> pagesToInsert = [];
     final List<ChunksCompanion> chunksToInsert = [];
     final List<ChunkEmbeddingsCompanion> embeddingsToInsert = [];
-
-    int pageCount = 0;
+    final List<CitationsCompanion> citationsToInsert = [];
 
     if (isImage) {
-      pageCount = 1;
       String ocrText = "";
       double confidence = 100.0;
 
@@ -525,17 +525,7 @@ class RagService {
         confidence = 100.0;
       }
 
-      // 1. Insert Document record
-      final docCompanion = DocumentsCompanion.insert(
-        id: docId,
-        title: title,
-        path: localFilePath,
-        createdAt: timestamp,
-        pageCount: 1,
-      );
-      await database.insertDocument(docCompanion);
-
-      // 2. Prepare Page Companion
+      // Prepare Page Companion
       final pageId = '$docId-p-1';
       pagesToInsert.add(PagesCompanion.insert(
         id: pageId,
@@ -545,7 +535,7 @@ class RagService {
         confidence: drift.Value(confidence),
       ));
 
-      // 3. Process Chunking
+      // Process Chunking
       final chunks = ChunkingEngine.chunkText(ocrText, chunkSizeWords: 45, overlapWords: 10);
       int chunkIndex = 1;
       for (final chunkText in chunks) {
@@ -562,90 +552,280 @@ class RagService {
           chunkId: chunkId,
           embeddingJson: jsonEncode(vector),
         ));
+
+        citationsToInsert.add(CitationsCompanion.insert(
+          id: '$docId-cit-$chunkIndex',
+          chunkId: chunkId,
+          pageNumber: 1,
+          bbox: jsonEncode([0.0, 0.0, 0.0, 0.0]),
+        ));
         chunkIndex++;
       }
     } else {
-      // Process PDF document
-      final PdfDocument document = PdfDocument(inputBytes: bytes);
-      final PdfTextExtractor extractor = PdfTextExtractor(document);
-      pageCount = document.pages.count;
-
-      // 1. Insert Document record
-      final docCompanion = DocumentsCompanion.insert(
-        id: docId,
-        title: title,
-        path: localFilePath,
-        createdAt: timestamp,
-        pageCount: pageCount,
+      // Process PDF document using layout parser
+      await _processLayoutAndEmbed(
+        docId: docId,
+        localFilePath: localFilePath,
+        bytes: bytes,
+        ocrLanguage: ocrLanguage,
+        pagesToInsert: pagesToInsert,
+        chunksToInsert: chunksToInsert,
+        embeddingsToInsert: embeddingsToInsert,
+        citationsToInsert: citationsToInsert,
       );
-      await database.insertDocument(docCompanion);
+    }
 
+    // 1. Insert Document record
+    final docCompanion = DocumentsCompanion.insert(
+      id: docId,
+      title: title,
+      path: localFilePath,
+      createdAt: timestamp,
+      pageCount: isImage ? 1 : pagesToInsert.length,
+      language: drift.Value(ocrLanguage),
+    );
+    await database.insertDocument(docCompanion);
+
+    // 2. Batch insert pages, chunks, embeddings, and citations
+    await database.insertPages(pagesToInsert);
+    await database.insertChunks(chunksToInsert);
+    await database.insertChunkEmbeddings(embeddingsToInsert);
+    await database.insertCitations(citationsToInsert);
+
+    final docs = await database.getAllDocuments();
+    return docs.firstWhere((d) => d.id == docId);
+  }
+
+  /// Clears the existing document text extraction, re-runs Tesseract OCR
+  /// or the native layout parser, and re-indexes all embeddings and citations.
+  Future<void> reExtractDocument(Document doc, String newOcrLanguage) async {
+    final file = File(doc.path);
+    if (!await file.exists()) {
+      throw Exception("Original file not found at ${doc.path}");
+    }
+    final bytes = await file.readAsBytes();
+
+    // 1. Delete existing page and chunk contents (triggers cascade deletion)
+    await database.clearDocumentContent(doc.id);
+
+    final List<PagesCompanion> pagesToInsert = [];
+    final List<ChunksCompanion> chunksToInsert = [];
+    final List<ChunkEmbeddingsCompanion> embeddingsToInsert = [];
+    final List<CitationsCompanion> citationsToInsert = [];
+
+    final lowercasePath = doc.path.toLowerCase();
+    final isImage = lowercasePath.endsWith('.png') ||
+                    lowercasePath.endsWith('.jpg') ||
+                    lowercasePath.endsWith('.jpeg');
+
+    if (isImage) {
+      String ocrText = "";
+      double confidence = 100.0;
+
+      try {
+        ocrText = await FlutterTesseractOcr.extractText(
+          doc.path,
+          language: newOcrLanguage,
+          args: {
+            "psm": "3",
+            "preserve_interword_spaces": "1",
+          },
+        );
+        ocrText = cleanHyphenatedWords(ocrText);
+        ocrText = cleanLineBreaks(ocrText);
+        confidence = estimateOcrConfidence(ocrText);
+      } catch (e) {
+        print("Error performing Tesseract OCR on image: $e");
+        ocrText = "OCR scanning failed for this image. Details: $e";
+        confidence = 0.0;
+      }
+
+      if (ocrText.trim().isEmpty) {
+        ocrText = "Image document with no readable text detected.";
+        confidence = 100.0;
+      }
+
+      pagesToInsert.add(PagesCompanion.insert(
+        id: '${doc.id}-p-1',
+        documentId: doc.id,
+        pageNumber: 1,
+        content: ocrText,
+        confidence: drift.Value(confidence),
+      ));
+
+      final chunks = ChunkingEngine.chunkText(ocrText, chunkSizeWords: 45, overlapWords: 10);
       int chunkIndex = 1;
+      for (final chunkText in chunks) {
+        final chunkId = '${doc.id}-c-$chunkIndex';
+        chunksToInsert.add(ChunksCompanion.insert(
+          id: chunkId,
+          documentId: doc.id,
+          pageNumber: 1,
+          chunkText: chunkText,
+        ));
 
-      for (int i = 0; i < pageCount; i++) {
-        final pageNum = i + 1;
-        String pageContent = extractor.extractText(startPageIndex: i, endPageIndex: i);
-        double pageConfidence = 100.0;
+        final vector = await embeddingService.generateEmbedding(chunkText);
+        embeddingsToInsert.add(ChunkEmbeddingsCompanion.insert(
+          chunkId: chunkId,
+          embeddingJson: jsonEncode(vector),
+        ));
 
-        // Detect if page contains scanned content rather than digital text stream
-        if (pageContent.trim().length < 15) {
-          try {
-            final pxDoc = await px.PdfDocument.openFile(localFilePath);
-            final pxPage = await pxDoc.getPage(pageNum);
-            final pxPageImage = await pxPage.render(
-              width: pxPage.width * 2,
-              height: pxPage.height * 2,
-              format: px.PdfPageImageFormat.png,
-            );
-            await pxPage.close();
-            await pxDoc.close();
+        citationsToInsert.add(CitationsCompanion.insert(
+          id: '${doc.id}-cit-$chunkIndex',
+          chunkId: chunkId,
+          pageNumber: 1,
+          bbox: jsonEncode([0.0, 0.0, 0.0, 0.0]),
+        ));
+        chunkIndex++;
+      }
+    } else {
+      // Process PDF document using layout parser
+      await _processLayoutAndEmbed(
+        docId: doc.id,
+        localFilePath: doc.path,
+        bytes: bytes,
+        ocrLanguage: newOcrLanguage,
+        pagesToInsert: pagesToInsert,
+        chunksToInsert: chunksToInsert,
+        embeddingsToInsert: embeddingsToInsert,
+        citationsToInsert: citationsToInsert,
+      );
+    }
 
-            if (pxPageImage != null) {
-              final tempDir = await getTemporaryDirectory();
-              final tempFile = File(p.join(tempDir.path, 'ocr_${docId}_p_$pageNum.png'));
-              await tempFile.writeAsBytes(pxPageImage.bytes);
+    // 2. Batch insert pages, chunks, embeddings, and citations
+    await database.insertPages(pagesToInsert);
+    await database.insertChunks(chunksToInsert);
+    await database.insertChunkEmbeddings(embeddingsToInsert);
+    await database.insertCitations(citationsToInsert);
 
-              final ocrResultText = await FlutterTesseractOcr.extractText(
-                tempFile.path,
-                language: ocrLanguage,
-                args: {
-                  "psm": "3",
-                  "preserve_interword_spaces": "1",
-                },
-              );
+    // 3. Update document language and page count in database
+    await (database.update(database.documents)..where((t) => t.id.equals(doc.id)))
+        .write(DocumentsCompanion(
+          language: drift.Value(newOcrLanguage),
+          pageCount: drift.Value(isImage ? 1 : pagesToInsert.length),
+        ));
+  }
 
-              if (await tempFile.exists()) {
-                await tempFile.delete();
-              }
+  /// Layout-aware parser processor that falls back to Tesseract OCR per page if scanned.
+  Future<void> _processLayoutAndEmbed({
+    required String docId,
+    required String localFilePath,
+    required List<int> bytes,
+    required String ocrLanguage,
+    required List<PagesCompanion> pagesToInsert,
+    required List<ChunksCompanion> chunksToInsert,
+    required List<ChunkEmbeddingsCompanion> embeddingsToInsert,
+    required List<CitationsCompanion> citationsToInsert,
+  }) async {
+    // Determine page count via Syncfusion PDF
+    int pageCount = 1;
+    try {
+      final PdfDocument document = PdfDocument(inputBytes: bytes);
+      pageCount = document.pages.count;
+      document.dispose();
+    } catch (e) {
+      print("Warning: failed to parse PDF page count with Syncfusion: $e");
+    }
 
-              if (ocrResultText.trim().isNotEmpty) {
-                pageContent = ocrResultText;
-                pageConfidence = estimateOcrConfidence(ocrResultText);
-              } else {
-                pageContent = "Scanned PDF page. No text detected during OCR scanning.";
-                pageConfidence = 100.0;
-              }
-            }
-          } catch (e) {
-            print("Error rendering PDF page $pageNum for Tesseract OCR: $e");
-            pageContent = "Scanned PDF page. [Failed to run OCR scanning: $e]";
-            pageConfidence = 0.0;
+    // 1. Invoke native Python layout parser
+    List<dynamic>? elements;
+    try {
+      final String? layoutJsonStr = await _channel.invokeMethod<String>(
+        'parsePdf',
+        {'path': localFilePath},
+      );
+      if (layoutJsonStr != null) {
+        final decoded = jsonDecode(layoutJsonStr);
+        if (decoded is List) {
+          elements = decoded;
+        } else if (decoded is Map && decoded['status'] == 'error') {
+          print("Native layout parser error: ${decoded['message']}");
+        }
+      }
+    } catch (e) {
+      print("Failed to run native layout parser MethodChannel: $e");
+    }
+
+    // Group elements by page number
+    final Map<int, List<Map<String, dynamic>>> elementsByPage = {};
+    if (elements != null) {
+      for (final elem in elements) {
+        if (elem is Map<String, dynamic>) {
+          final pageNum = elem['page'] as int?;
+          if (pageNum != null) {
+            elementsByPage.putIfAbsent(pageNum, () => []).add(elem);
           }
+        }
+      }
+    }
+
+    int chunkIndex = 1;
+
+    for (int pageNum = 1; pageNum <= pageCount; pageNum++) {
+      final pageElements = elementsByPage[pageNum] ?? [];
+      
+      // Calculate total text length of elements on this page
+      int textLength = 0;
+      for (final elem in pageElements) {
+        final text = elem['text'] as String?;
+        if (text != null) {
+          textLength += text.length;
+        }
+      }
+
+      String pageContent = "";
+      double pageConfidence = 100.0;
+      bool isScanned = pageElements.isEmpty || (textLength < 25 && pageElements.every((e) => e['type'] != 'table'));
+
+      if (isScanned) {
+        // Run Tesseract OCR on page image
+        try {
+          final pxDoc = await px.PdfDocument.openFile(localFilePath);
+          final pxPage = await pxDoc.getPage(pageNum);
+          final pxPageImage = await pxPage.render(
+            width: pxPage.width * 2,
+            height: pxPage.height * 2,
+            format: px.PdfPageImageFormat.png,
+          );
+          await pxPage.close();
+          await pxDoc.close();
+
+          if (pxPageImage != null) {
+            final tempDir = await getTemporaryDirectory();
+            final tempFile = File(p.join(tempDir.path, 'ocr_${docId}_p_$pageNum.png'));
+            await tempFile.writeAsBytes(pxPageImage.bytes);
+
+            final ocrResultText = await FlutterTesseractOcr.extractText(
+              tempFile.path,
+              language: ocrLanguage,
+              args: {
+                "psm": "3",
+                "preserve_interword_spaces": "1",
+              },
+            );
+
+            if (await tempFile.exists()) {
+              await tempFile.delete();
+            }
+
+            if (ocrResultText.trim().isNotEmpty) {
+              pageContent = ocrResultText;
+              pageConfidence = estimateOcrConfidence(ocrResultText);
+            } else {
+              pageContent = "Scanned PDF page. No text detected during OCR scanning.";
+              pageConfidence = 100.0;
+            }
+          }
+        } catch (e) {
+          print("Error rendering PDF page $pageNum for Tesseract OCR: $e");
+          pageContent = "Scanned PDF page. [Failed to run OCR scanning: $e]";
+          pageConfidence = 0.0;
         }
 
         pageContent = cleanHyphenatedWords(pageContent);
         pageContent = cleanLineBreaks(pageContent);
 
-        final pageId = '$docId-p-$pageNum';
-        pagesToInsert.add(PagesCompanion.insert(
-          id: pageId,
-          documentId: docId,
-          pageNumber: pageNum,
-          content: pageContent,
-          confidence: drift.Value(pageConfidence),
-        ));
-
-        // Process Chunking
+        // Process standard chunking for scanned content
         final chunks = ChunkingEngine.chunkText(pageContent, chunkSizeWords: 45, overlapWords: 10);
         for (final chunkText in chunks) {
           final chunkId = '$docId-c-$chunkIndex';
@@ -661,19 +841,102 @@ class RagService {
             chunkId: chunkId,
             embeddingJson: jsonEncode(vector),
           ));
+
+          citationsToInsert.add(CitationsCompanion.insert(
+            id: '$docId-cit-$chunkIndex',
+            chunkId: chunkId,
+            pageNumber: pageNum,
+            bbox: jsonEncode([0.0, 0.0, 0.0, 0.0]),
+          ));
+
           chunkIndex++;
         }
+      } else {
+        // Process layout elements
+        final List<String> pageSegments = [];
+        
+        for (final elem in pageElements) {
+          final type = elem['type'] as String? ?? 'paragraph';
+          final bboxList = elem['bbox'] as List<dynamic>? ?? [0, 0, 0, 0];
+          final bboxJson = jsonEncode(bboxList.map((x) => (x as num).toDouble()).toList());
+
+          if (type == 'table') {
+            final grid = elem['grid'] as List<dynamic>? ?? [];
+            if (grid.isEmpty) continue;
+
+            final tableText = grid.map((row) => (row as List).map((c) => c?.toString() ?? '').join(' | ')).join('\n');
+            final formattedTableStr = "Table:\n$tableText";
+            pageSegments.add(formattedTableStr);
+
+            // Insert table as a single chunk
+            final chunkId = '$docId-c-$chunkIndex';
+            chunksToInsert.add(ChunksCompanion.insert(
+              id: chunkId,
+              documentId: docId,
+              pageNumber: pageNum,
+              chunkText: formattedTableStr,
+            ));
+
+            final vector = await embeddingService.generateEmbedding(formattedTableStr);
+            embeddingsToInsert.add(ChunkEmbeddingsCompanion.insert(
+              chunkId: chunkId,
+              embeddingJson: jsonEncode(vector),
+            ));
+
+            citationsToInsert.add(CitationsCompanion.insert(
+              id: '$docId-cit-$chunkIndex',
+              chunkId: chunkId,
+              pageNumber: pageNum,
+              bbox: bboxJson,
+            ));
+
+            chunkIndex++;
+          } else {
+            final text = elem['text'] as String? ?? '';
+            if (text.trim().isEmpty) continue;
+
+            final cleanedText = cleanLineBreaks(cleanHyphenatedWords(text));
+            pageSegments.add(cleanedText);
+
+            // Chunk paragraphs, headings, lists
+            final chunks = ChunkingEngine.chunkText(cleanedText, chunkSizeWords: 45, overlapWords: 10);
+            for (final chunkText in chunks) {
+              final chunkId = '$docId-c-$chunkIndex';
+              chunksToInsert.add(ChunksCompanion.insert(
+                id: chunkId,
+                documentId: docId,
+                pageNumber: pageNum,
+                chunkText: chunkText,
+              ));
+
+              final vector = await embeddingService.generateEmbedding(chunkText);
+              embeddingsToInsert.add(ChunkEmbeddingsCompanion.insert(
+                chunkId: chunkId,
+                embeddingJson: jsonEncode(vector),
+              ));
+
+              citationsToInsert.add(CitationsCompanion.insert(
+                id: '$docId-cit-$chunkIndex',
+                chunkId: chunkId,
+                pageNumber: pageNum,
+                bbox: bboxJson,
+              ));
+
+              chunkIndex++;
+            }
+          }
+        }
+
+        pageContent = pageSegments.join('\n\n');
       }
 
-      document.dispose();
+      pagesToInsert.add(PagesCompanion.insert(
+        id: '$docId-p-$pageNum',
+        documentId: docId,
+        pageNumber: pageNum,
+        content: pageContent,
+        confidence: drift.Value(pageConfidence),
+      ));
     }
-
-    // Batch insert pages, chunks, and embeddings
-    await database.insertPages(pagesToInsert);
-    await database.insertChunks(chunksToInsert);
-    await database.insertChunkEmbeddings(embeddingsToInsert);
-
-    final docs = await database.getAllDocuments();
-    return docs.firstWhere((d) => d.id == docId);
   }
 }
